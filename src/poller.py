@@ -20,8 +20,15 @@ capture actually succeeded. A failed cycle never overwrites
 previously-good data with garbage. Each field tracks its own success
 and timestamp independently, since they don't all succeed or fail
 together.
+
+Everything is stored per RUN of a container -- (container id, StartedAt)
+-- not per container id. A stopped container keeps its id when it's
+started again, and a poll cycle that was in flight while it died used to
+store its results after that death's evidence had been written; the next
+run, if too short to be polled itself, was then given them as its own.
 """
 
+import collections
 import threading
 import time
 
@@ -32,7 +39,9 @@ from capture import (
     capture_process_list,
     capture_resource_counters,
     get_client,
+    get_container_started_at,
     is_failure,
+    parse_docker_timestamp,
     resource_delta,
 )
 
@@ -45,11 +54,20 @@ _CAPTURE_FIELDS = {
     "logs": capture_logs,
 }
 
+# All keyed by run: (container id, StartedAt as Docker reports it).
 _latest_snapshot = {}
 _lock = threading.Lock()
-_watching = 0  # running containers seen by the last poll cycle (for the listener's heartbeat)
-_running_ids = set()
+_running = {}  # container id -> run key, as of the last poll cycle
 _stop_flag = threading.Event()
+
+# Runs whose evidence has been taken: a poll still in flight at that
+# moment must not store anything for them afterwards.
+_finished_runs = collections.OrderedDict()
+_MAX_FINISHED_RUNS = 1000
+# A run that is over but whose death was never handled (the listener was
+# disconnected from Docker) is dropped after this long.
+_UNCLAIMED_RUN_SECONDS = 600
+_last_stored = {}
 
 # Per-container history of every socket (listening port or connection)
 # the poller has seen. The snapshot above only keeps the LATEST network
@@ -70,9 +88,9 @@ _resources = {}
 _MAX_RESOURCE_SAMPLES = 1200
 
 
-def _record_resources(cid, name, counters, at):
+def _record_resources(run, name, counters, at):
     """Record one reading. Caller holds _lock."""
-    history = _resources.setdefault(cid, {"name": name, "last": None, "samples": []})
+    history = _resources.setdefault(run, {"name": name, "last": None, "samples": []})
     last = history["last"]
     delta = resource_delta(last["counters"], counters, at - last["at"]) if last else None
     history["last"] = {"counters": counters, "at": at}
@@ -98,10 +116,10 @@ def live_resources():
     """The latest figures for every running container, for the dashboard."""
     with _lock:
         return [
-            {"id": cid[:12], "name": h["name"], **{k: v for k, v in h["latest"].items() if k != "at"},
+            {"id": run[0][:12], "name": h["name"], **{k: v for k, v in h["latest"].items() if k != "at"},
              "sampled_at": h["latest"]["at"]}
-            for cid, h in _resources.items()
-            if h.get("latest") and cid in _running_ids
+            for run, h in _resources.items()
+            if h.get("latest") and _running.get(run[0]) == run
         ]
 
 
@@ -109,9 +127,9 @@ def _socket_key(sock):
     return (sock["proto"], sock["local_ip"], sock["local_port"], sock["remote_ip"], sock["remote_port"])
 
 
-def _update_port_history(cid, sockets, seen_at):
+def _update_port_history(run, sockets, seen_at):
     """Record one successful network read. Caller holds _lock."""
-    history = _port_history.setdefault(cid, {
+    history = _port_history.setdefault(run, {
         "first_poll": seen_at, "last_poll": None, "polls": 0,
         "open": {}, "closed": [], "truncated": False,
     })
@@ -147,17 +165,54 @@ def _update_port_history(cid, sockets, seen_at):
     history["polls"] += 1
 
 
+def _store(run, name, results, counters, resources_at):
+    """Keep one container's poll results. Caller holds _lock."""
+    if run in _finished_runs:
+        return  # its evidence was written while this poll was in flight
+    _last_stored[run] = time.time()
+    if counters is not None:
+        _record_resources(run, name, counters, resources_at)
+    entry = _latest_snapshot.setdefault(run, {})
+    for field, (started, result) in results.items():
+        if not is_failure(result):
+            entry[field] = result
+            entry[f"{field}_snapshot_at"] = started
+    started, network = results["network_state"]
+    if not is_failure(network) and "sockets" in network:
+        _update_port_history(run, network["sockets"], started)
+
+
+def _drop(run):
+    """Forget one run. Caller holds _lock."""
+    for store in (_latest_snapshot, _port_history, _resources, _last_stored):
+        store.pop(run, None)
+
+
+def _drop_unclaimed():
+    """Caller holds _lock."""
+    cutoff = time.time() - _UNCLAIMED_RUN_SECONDS
+    for run in [r for r, at in _last_stored.items() if at < cutoff and _running.get(r[0]) != r]:
+        _drop(run)
+
+
 def _poll_loop():
-    global _watching, _running_ids
-    client = get_client()
+    global _running
     while not _stop_flag.is_set():
         cycle_start = time.time()
         try:
-            running = client.containers.list()  # running containers only
-            _watching = len(running)
-            _running_ids = {c.id for c in running}
+            # Running containers only. ignore_removed: one container removed
+            # mid-listing must not cost every other container this cycle.
+            try:
+                running = get_client().containers.list(ignore_removed=True)
+            except Exception:
+                _running = {}  # Docker can't be reached: nothing is being watched
+                raise
+            _running = {c.id: (c.id, c.attrs["State"]["StartedAt"]) for c in running}
+            with _lock:
+                _drop_unclaimed()
             for container in running:
                 cid = container.id
+                run = _running[cid]
                 # Each field is timestamped when ITS capture started.
                 # Previously one timestamp was taken after all four had
                 # finished, which made network_state (captured first) look
@@ -172,17 +227,14 @@ def _poll_loop():
                 resources_at = time.time()
                 counters = capture_resource_counters(cid)
 
+                # Restarted while being read? Then there's no telling which
+                # run each field came from, so none of it is kept. (An error
+                # here means it's gone, so it can't have been restarted.)
+                started_now = get_container_started_at(cid)
+                if isinstance(started_now, str) and started_now != run[1]:
+                    continue
                 with _lock:
-                    if counters is not None:
-                        _record_resources(cid, container.name, counters, resources_at)
-                    entry = _latest_snapshot.setdefault(cid, {})
-                    for field, (started, result) in results.items():
-                        if not is_failure(result):
-                            entry[field] = result
-                            entry[f"{field}_snapshot_at"] = started
-                    started, network = results["network_state"]
-                    if not is_failure(network) and "sockets" in network:
-                        _update_port_history(cid, network["sockets"], started)
+                    _store(run, container.name, results, counters, resources_at)
         except Exception as e:
             print(f"[poller] error during poll cycle: {e}")
 
@@ -220,14 +272,34 @@ def stop():
 
 def watching_count():
     """How many running containers the last poll cycle covered."""
-    return _watching
+    return len(_running)
 
 
-def get_last_snapshot(container_id, died_at=None):
-    """Retrieve the most recent successful pre-death snapshot for a
-    container, per field. A field that never succeeded says so
+def _started_epoch(run):
+    try:
+        return parse_docker_timestamp(run[1]).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def run_started_at(container_id, died_at):
+    """StartedAt (as Docker reported it) of the polled run of this
+    container that a death at died_at -- daemon clock -- belongs to: the
+    latest one started before it. None if no such run was polled."""
+    with _lock:
+        runs = [(_started_epoch(r), r) for r in _last_stored if r[0] == container_id]
+    runs = [(t, r) for t, r in runs if t is not None and (died_at is None or t <= died_at)]
+    return max(runs)[1][1] if runs else None
+
+
+def get_last_snapshot(container_id, started_at, died_at=None):
+    """Retrieve the most recent successful pre-death snapshot for ONE RUN
+    of a container, per field. A field that never succeeded says so
     honestly rather than returning stale garbage. Ages are per-field,
     since different fields may have last succeeded at different times.
+
+    started_at is that run's StartedAt, exactly as Docker reports it;
+    anything else finds nothing rather than another run's data.
 
     died_at must be the actual moment of death on THIS host's clock
     (listener.py derives it from State.FinishedAt), not whenever the
@@ -239,10 +311,16 @@ def get_last_snapshot(container_id, died_at=None):
     is removed, so a poll can capture them a few ms post-mortem. Network
     state and the process list can't be captured after death at all, so
     theirs can only dip below zero by the clock-offset uncertainty."""
+    # Not a timestamp (unreadable StartedAt): no run matches, so none is used.
+    run = (container_id, started_at if isinstance(started_at, str) else None)
     with _lock:
-        entry = _latest_snapshot.pop(container_id, {})
-        history = _port_history.pop(container_id, None)
-        resources = _resources.pop(container_id, None)
+        entry = _latest_snapshot.get(run, {})
+        history = _port_history.get(run)
+        resources = _resources.get(run)
+        _drop(run)
+        _finished_runs[run] = True
+        while len(_finished_runs) > _MAX_FINISHED_RUNS:
+            _finished_runs.popitem(last=False)
 
     result = {
         "port_history": _finish_port_history(history),

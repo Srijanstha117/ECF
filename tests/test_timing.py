@@ -177,7 +177,7 @@ class HandleKillThenDieRegressionTest(unittest.TestCase):
         net_snapshot_at = now - 0.60
         proc_snapshot_at = now - 0.59
 
-        poller._latest_snapshot[cid] = {
+        poller._latest_snapshot[(cid, docker_ts(started))] = {
             "network_state": {"method": "exec_fallback", "latency_seconds": 0.03, "data": "sl local_address"},
             "network_state_snapshot_at": net_snapshot_at,
             "process_list": {"Titles": ["PID"], "Processes": [["1"]]},

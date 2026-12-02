@@ -46,13 +46,23 @@ def get_client():
     return _thread_local.client
 
 
+def _capture_error(e):
+    """A failed capture, as data. Captures catch everything, not just
+    Docker's own APIError: a dropped connection or a timeout raises a
+    requests error instead, and letting that through used to end the
+    whole listener -- losing every later container, not just this field."""
+    if isinstance(e, docker.errors.APIError):
+        return {"error": str(e)}
+    return {"error": f"{type(e).__name__}: {e}"}
+
+
 def capture_process_list(container_id):
     """Process list from inside the container, as the host sees it.
     Equivalent to `docker top <container>`."""
     try:
         return get_client().api.top(container_id)
-    except docker.errors.APIError as e:
-        return {"error": str(e)}
+    except Exception as e:
+        return _capture_error(e)
 
 
 def capture_filesystem_diff(container_id):
@@ -68,8 +78,8 @@ def capture_filesystem_diff(container_id):
     arrive as exceptions, so None can only mean "no changes"."""
     try:
         return get_client().api.diff(container_id) or []
-    except docker.errors.APIError as e:
-        return {"error": str(e)}
+    except Exception as e:
+        return _capture_error(e)
 
 
 def capture_logs(container_id, tail=200):
@@ -77,8 +87,8 @@ def capture_logs(container_id, tail=200):
     try:
         raw = get_client().api.logs(container_id, tail=tail, timestamps=True)
         return raw.decode("utf-8", errors="replace")
-    except docker.errors.APIError as e:
-        return {"error": str(e)}
+    except Exception as e:
+        return _capture_error(e)
 
 
 # The socket tables read on every network capture. tcp/udp are IPv4,
@@ -194,8 +204,8 @@ def _read_proc_net_direct(container_id):
                 "inside a VM. Should work on a native Linux host."
             ),
         }
-    except docker.errors.APIError as e:
-        return {"ok": False, "error": str(e)}
+    except Exception as e:
+        return {"ok": False, **_capture_error(e)}
 
 
 def _exec_read_proc_net(container_id):
@@ -344,6 +354,15 @@ def get_container_started_at(container_id):
     truth instead of relying on separately remembering what --delay
     was used for a given run, which doesn't scale and isn't rigorous."""
     return _get_state_timestamp(container_id, "StartedAt")
+
+
+def get_container_stop_signal(container_id):
+    """The signal `docker stop` sends this container: its image's
+    STOPSIGNAL (e.g. SIGWINCH for httpd), or SIGTERM if it sets none."""
+    try:
+        return get_client().api.inspect_container(container_id)["Config"].get("StopSignal") or "SIGTERM"
+    except Exception:
+        return "SIGTERM"
 
 
 def get_container_finished_at(container_id):
