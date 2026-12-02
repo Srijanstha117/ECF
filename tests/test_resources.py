@@ -45,14 +45,15 @@ class ResourceDeltaTests(unittest.TestCase):
 
 
 class ResourceHistoryTests(unittest.TestCase):
-    CID = "r" * 64
+    CID = ("r" * 64, "2026-09-27T10:00:00Z")  # one run: container id + StartedAt
 
     def setUp(self):
         poller._resources.pop(self.CID, None)
         self.addCleanup(poller._resources.pop, self.CID, None)
 
     def test_history_and_live_figures(self):
-        poller._running_ids = {self.CID}
+        self.addCleanup(setattr, poller, "_running", poller._running)
+        poller._running = {self.CID[0]: self.CID}
         for i in range(4):
             poller._record_resources(self.CID, "web", counters(i * 500_000_000, i * 2_000_000_000, rx=i * 100), 100 + i * 0.5)
         history = poller._resources[self.CID]

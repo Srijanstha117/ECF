@@ -31,6 +31,7 @@ Stop with:  Ctrl+C in the terminal, or the dashboard's "Stop listener"
             button (it drops a stop-request file this process watches for).
 """
 
+import collections
 import itertools
 import json
 import os
@@ -39,6 +40,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 
 import poller
 import runlog
@@ -50,6 +52,7 @@ from capture import (
     get_client,
     get_container_finished_at,
     get_container_started_at,
+    get_container_stop_signal,
     hash_evidence,
     is_failure,
     measure_daemon_clock_offset,
@@ -110,6 +113,7 @@ def _write_heartbeat(state):
 STOP_REQUEST_PATH = os.path.join(EVIDENCE_DIR, ".listener.stop")
 _stopping = threading.Event()
 _events_stream = None
+_state = "running"  # what the heartbeat reports: running / waiting_docker
 
 
 def stop_requested():
@@ -133,7 +137,13 @@ def _heartbeat_loop(stop):
             print("[*] Stop requested from the dashboard.")
             _stop_event_loop()
             return
-        _write_heartbeat("running")
+        _write_heartbeat(_state)
+
+
+def _set_state(state):
+    global _state
+    _state = state
+    _write_heartbeat(state)
 
 
 def _stop_event_loop():
@@ -428,19 +438,60 @@ def _resource_timeline(history, lifetime, death_time_host):
     }
 
 
+# Docker's "kill" event only means a signal was SENT. Many don't end the
+# container (SIGHUP to reload a config, SIGUSR1 to reopen logs, a SIGTERM
+# the process ignores), so a signal is only tied to a death that follows
+# it closely enough. Stop signals get longer: `docker stop` waits out a
+# grace period first (10 s by default, 30 s in Kubernetes).
+STOP_SIGNAL_WINDOW_SECONDS = 120
+OTHER_SIGNAL_WINDOW_SECONDS = 3  # covers the die event's own ~0.3 s delay
+_MAX_SIGNALS_KEPT = 50
+
+
+def _signal_window(pending):
+    stops = pending.get("is_stop_signal") or pending.get("sigkill_event_time_ns") is not None
+    return STOP_SIGNAL_WINDOW_SECONDS if stops else OTHER_SIGNAL_WINDOW_SECONDS
+
+
+def _seconds_since_signal(pending, now_ns):
+    """From the last signal of this stop sequence to now_ns, or None if
+    either time is unknown."""
+    sent = pending.get("sigkill_event_time_ns") or pending.get("first_kill_event_time_ns")
+    return (now_ns - sent) / 1e9 if sent and now_ns else None
+
+
+def _signal_ended_it(pending, die_event_time_ns, exit_code):
+    """Is this pending kill capture about the death that just happened?"""
+    elapsed = _seconds_since_signal(pending, die_event_time_ns)
+    if elapsed is None or elapsed <= _signal_window(pending):
+        return True
+    # Died of the very signal that was sent (exit code 128 + n), just late.
+    number = _signal_number(pending.get("first_kill_signal"))
+    return number is not None and str(exit_code) == str(128 + number) and elapsed <= STOP_SIGNAL_WINDOW_SECONDS
+
+
 def handle_kill(container_id, container_name, kill_event_time_ns, signal):
     """Reactive, best-effort: race to capture live-only evidence
     before the process actually exits. Known to lose against SIGKILL;
     kept because it's free and can win against a graceful stop."""
     pending = _pending_live_capture.get(container_id)
+    sent = {"signal": _signal_name(signal), "time_ns": kill_event_time_ns}
+    signals = ((pending or {}).get("signals") or []) + [sent]
+    signals = signals[-_MAX_SIGNALS_KEPT:]
     if pending is not None:
-        # docker stop sends SIGTERM, then SIGKILL once the grace period
-        # runs out. Only capture once, but do note when the SIGKILL
-        # landed -- it's a fallback timestamp for the moment of death,
-        # and it's what tells "stopped" apart from "stopped, then killed".
-        if _is_sigkill(signal) and pending.get("sigkill_event_time_ns") is None:
-            pending["sigkill_event_time_ns"] = kill_event_time_ns
-        return
+        elapsed = _seconds_since_signal(pending, kill_event_time_ns)
+        stopping = pending.get("is_stop_signal") or pending.get("sigkill_event_time_ns") is not None
+        if stopping and (elapsed is None or elapsed <= STOP_SIGNAL_WINDOW_SECONDS):
+            # docker stop sends SIGTERM, then SIGKILL once the grace period
+            # runs out. Only capture once, but do note when the SIGKILL
+            # landed -- it's a fallback timestamp for the moment of death,
+            # and it's what tells "stopped" apart from "stopped, then killed".
+            pending["signals"] = signals
+            if _is_sigkill(signal) and pending.get("sigkill_event_time_ns") is None:
+                pending["sigkill_event_time_ns"] = kill_event_time_ns
+            return
+        # Otherwise the earlier signal didn't end the container and this is
+        # a new one: capture again, replacing what is by now old data.
 
     # Read first, before the live-capture race below. It's what lets every
     # evidence file carry its own ground-truth lifetime instead of relying
@@ -479,13 +530,44 @@ def handle_kill(container_id, container_name, kill_event_time_ns, signal):
         # container ignores it past the grace period).
         "first_kill_signal": str(signal) if signal is not None else None,
         "first_kill_event_time_ns": kill_event_time_ns,
+        # Asked last: the race above matters more. Only unusual signals
+        # need it, and those leave the container running to be asked.
+        "is_stop_signal": _is_stop_signal(container_id, signal),
+        "signals": signals,
     }
 
 
-_SIGNAL_NAMES = {"1": "SIGHUP", "2": "SIGINT", "3": "SIGQUIT", "9": "SIGKILL", "15": "SIGTERM"}
+_SIGNAL_NUMBERS = {
+    "SIGHUP": 1, "SIGINT": 2, "SIGQUIT": 3, "SIGKILL": 9, "SIGUSR1": 10, "SIGUSR2": 12,
+    "SIGTERM": 15, "SIGCONT": 18, "SIGSTOP": 19, "SIGWINCH": 28,
+}
+_SIGNAL_NAMES = {number: name for name, number in _SIGNAL_NUMBERS.items()}
 
 
-def _termination(first_signal, sigkill_event_time_ns, first_kill_event_time_ns, exit_code):
+def _signal_number(signal):
+    """15, "15", "TERM" and "SIGTERM" -> 15; None if not recognised."""
+    text = str(signal).upper()
+    if text.isdigit():
+        return int(text)
+    return _SIGNAL_NUMBERS.get(text if text.startswith("SIG") else "SIG" + text)
+
+
+def _signal_name(signal):
+    if signal is None:
+        return None
+    return _SIGNAL_NAMES.get(_signal_number(signal), f"signal {signal}")
+
+
+def _is_stop_signal(container_id, signal):
+    """A request to shut down, as opposed to e.g. a reload."""
+    number = _signal_number(signal)
+    if number in (2, 3, 9, 15):
+        return True
+    return number is not None and number == _signal_number(get_container_stop_signal(container_id))
+
+
+def _termination(first_signal, sigkill_event_time_ns, first_kill_event_time_ns, exit_code, earlier_signals=(),
+                 is_stop_signal=None):
     """How the container ended, from the signals Docker sent it and its
     exit code:
       - no signal at all            -> it exited on its own
@@ -493,25 +575,34 @@ def _termination(first_signal, sigkill_event_time_ns, first_kill_event_time_ns, 
       - SIGTERM, no SIGKILL after   -> stopped: shut down within the grace period
       - SIGTERM, then SIGKILL       -> stopped, then force-killed (`docker stop`
                                        timed out)
+    earlier_signals are ones it was sent but carried on running after;
+    they're mentioned, never given as how it ended.
     """
-    name = _SIGNAL_NAMES.get(str(first_signal), f"signal {first_signal}") if first_signal else None
+    name = _signal_name(first_signal) if first_signal else None
+    # The image's own stop signal counts as a stop too, whatever it is.
+    stop = is_stop_signal if is_stop_signal is not None else _signal_number(first_signal) == 15
+    stop = stop and _signal_number(first_signal) not in (2, 3)  # `docker kill -s INT`: shown as that signal
     code = int(exit_code) if exit_code not in (None, "") and str(exit_code).lstrip("-").isdigit() else None
     if first_signal is None:
         verdict = "exited"
         label = "Exited on its own" if code in (0, None) else "Exited on its own with an error"
         detail = "No stop or kill signal was sent; the container's main process ended by itself."
+        if earlier_signals:
+            detail = ("The container's main process ended by itself. It had been sent "
+                      + ", ".join(dict.fromkeys(s["signal"] for s in earlier_signals if s.get("signal")))
+                      + " earlier, but kept running.")
     elif _is_sigkill(first_signal):
         verdict, label = "killed", "Killed"
         detail = "Sent SIGKILL straight away (docker kill), with no chance to shut down."
-    elif str(first_signal) in ("15", "SIGTERM", "TERM") and sigkill_event_time_ns:
+    elif stop and sigkill_event_time_ns:
         verdict, label = "stopped_then_killed", "Stopped, then force-killed"
         after = (sigkill_event_time_ns - first_kill_event_time_ns) / 1e9 if first_kill_event_time_ns else None
-        detail = ("Asked to shut down with SIGTERM (docker stop), but it hadn't exited "
+        detail = (f"Asked to shut down with {name} (docker stop), but it hadn't exited "
                   + (f"{after:.1f} s later" if after is not None else "within the grace period")
                   + ", so it was force-killed with SIGKILL.")
-    elif str(first_signal) in ("15", "SIGTERM", "TERM"):
+    elif stop:
         verdict, label = "stopped", "Stopped"
-        detail = "Asked to shut down with SIGTERM (docker stop) and exited within the grace period."
+        detail = f"Asked to shut down with {name} (docker stop) and exited within the grace period."
     else:
         verdict, label = "signalled", f"Sent {name}"
         detail = f"Sent {name}" + (", then SIGKILL." if sigkill_event_time_ns else ".")
@@ -524,6 +615,38 @@ def _termination(first_signal, sigkill_event_time_ns, first_kill_event_time_ns, 
         "sigkill_sent": bool(sigkill_event_time_ns),
         "exit_code": code,
     }
+
+
+def _run_times(container_id, started_at_kill, finished_at_raw, die_event_time_ns):
+    """StartedAt and FinishedAt of the run that just died.
+
+    StartedAt is normally captured at "kill" time, while the container
+    still existed. Otherwise: a direct check now, then the poller's record
+    (a --rm container may already be removed). The container may also have
+    been started again already (a restart policy does it in ~0.1 s), and
+    then Docker is describing the NEXT run -- recognisable because its
+    times are after this death -- which must not be mixed into this one."""
+    die_event = die_event_time_ns / 1e9 if die_event_time_ns else None
+
+    def belongs_to_next_run(raw):
+        t = _parse_docker_ts_or_none(raw)
+        return t is not None and die_event is not None and t > die_event
+
+    if belongs_to_next_run(finished_at_raw):
+        finished_at_raw = {"error": "the container has already been started and stopped again; "
+                                    "Docker only keeps the newest FinishedAt"}
+    if isinstance(started_at_kill, str):
+        return started_at_kill, finished_at_raw
+    started_at_raw = get_container_started_at(container_id)
+    died = _parse_docker_ts_or_none(finished_at_raw) or die_event
+    started = _parse_docker_ts_or_none(started_at_raw)
+    if started is None or (died is not None and started > died):
+        polled = poller.run_started_at(container_id, died)
+        if polled is not None:
+            started_at_raw = polled
+        elif started is not None:
+            started_at_raw = {"error": "the container had already been started again, and this run was never polled"}
+    return started_at_raw, finished_at_raw
 
 
 def handle_die(container_id, container_name, die_event_time_ns, exit_code=None):
@@ -547,15 +670,22 @@ def handle_die(container_id, container_name, die_event_time_ns, exit_code=None):
     finished_at_raw = get_container_finished_at(container_id)
 
     live = _pending_live_capture.pop(container_id, {})
+    signals = live.get("signals") or []
+    if live and not _signal_ended_it(live, die_event_time_ns, exit_code):
+        # Captured for a signal this container survived, possibly hours
+        # ago: not evidence of how it was when it died.
+        age = _seconds_since_signal(live, die_event_time_ns)
+        not_used = {"error": f"not used: captured {age:.0f} s before it died, for an earlier signal "
+                             f"({_signal_name(live.get('first_kill_signal'))}) that didn't end the container"}
+        live = {"network_state": not_used, "process_list": not_used}
     reactive["network_state"] = live.get("network_state")
     reactive["process_list"] = live.get("process_list")
 
-    # StartedAt is normally captured at "kill" time, while the container
-    # still existed. Falls back to a best-effort direct check at "die"
-    # time only if no kill event was ever seen (which will usually fail
-    # for --rm containers already removed by now -- reported honestly,
-    # not hidden).
-    started_at_raw = live.get("started_at_raw") or get_container_started_at(container_id)
+    started_at_raw, finished_at_raw = _run_times(
+        container_id, live.get("started_at_raw"), finished_at_raw, die_event_time_ns)
+    started = _parse_docker_ts_or_none(started_at_raw)
+    if started is not None:  # only signals sent during this run
+        signals = [s for s in signals if not s.get("time_ns") or s["time_ns"] / 1e9 >= started]
     container_lifetime_seconds, timing = _reconstruct_timing(
         started_at_raw,
         finished_at_raw,
@@ -564,7 +694,7 @@ def handle_die(container_id, container_name, die_event_time_ns, exit_code=None):
         die_handled_at=t0,
     )
 
-    snapshot = poller.get_last_snapshot(container_id, died_at=timing["death_time_host_clock"])
+    snapshot = poller.get_last_snapshot(container_id, started_at_raw, died_at=timing["death_time_host_clock"])
     captured_at = time.time()
 
     evidence = {
@@ -578,7 +708,10 @@ def handle_die(container_id, container_name, die_event_time_ns, exit_code=None):
             live.get("sigkill_event_time_ns"),
             live.get("first_kill_event_time_ns"),
             exit_code,
+            earlier_signals=signals,
+            is_stop_signal=live.get("is_stop_signal"),
         ),
+        "signals_received": signals,
         "timing": timing,
         "reactive_postmortem_latency_seconds": reactive_postmortem_latency,
         "live_kill_trigger_started_at": live.get("live_capture_started_at"),
@@ -615,44 +748,73 @@ def main():
 
     _clear_stop_request()  # a leftover request is not meant for this listener
 
-    # Started by the dashboard, Docker Desktop may not be up yet: start it,
-    # then wait (saying so in the heartbeat) instead of crashing.
-    _write_heartbeat("waiting_docker")
-    launched_docker = False
-    while True:
-        try:
-            client = get_client()
-            client.ping()
-            break
-        except Exception as e:
-            if not BACKGROUND:
-                raise
-            if stop_requested():
-                _clear_stop_request()
-                print("[*] Stop requested while waiting for Docker.")
-                return
-            if not launched_docker:
-                launched_docker = True
-                if start_docker_desktop():
-                    print("[*] Docker isn't running -- started Docker Desktop.")
-            print(f"[*] Waiting for Docker ({str(e).splitlines()[0][:90]})")
-            _write_heartbeat("waiting_docker")
-            time.sleep(3)
-
-    poller.start()
     stop = threading.Event()
-    _write_heartbeat("running")
+    _set_state("waiting_docker")
     threading.Thread(target=_heartbeat_loop, args=(stop,), daemon=True).start()
-    print("[*] Listening for container lifecycle events...")
     try:
-        _event_loop(client)
-    except Exception:
-        if not _stopping.is_set():
-            raise  # a real failure; a requested stop just breaks the stream
+        # Started by the dashboard, Docker Desktop may not be up yet: start
+        # it, then wait (saying so in the heartbeat) instead of crashing.
+        client = _wait_for_docker(launch=BACKGROUND, wait=BACKGROUND)
+        if client is None:
+            return
+        poller.start()
+        _listen(client)
     finally:
         stop.set()
         _write_heartbeat("stopped")
         print("[*] Stopped.")
+
+
+def _wait_for_docker(launch, wait):
+    """A working client, or None if a stop was requested meanwhile. With
+    wait=False, a Docker that can't be reached is raised straight away."""
+    waited = False
+    while not _stopping.is_set():
+        try:
+            client = get_client()
+            client.ping()
+            return client
+        except Exception as e:
+            if not wait:
+                raise
+            if not waited:
+                waited = True
+                if launch and start_docker_desktop():
+                    print("[*] Docker isn't running -- started Docker Desktop.")
+                print(f"[*] Waiting for Docker ({str(e).splitlines()[0][:90]})")
+            _stopping.wait(3)
+    return None
+
+
+def _listen(client):
+    """Follow Docker's events until asked to stop, reconnecting whenever
+    the stream ends (Docker Desktop restarted or updated, or the connection
+    dropped). It used to end the listener, with nothing captured until
+    someone noticed. Each reconnect asks for events since the last one
+    handled, so a brief drop misses nothing; after a full Docker restart
+    the daemon may no longer have the events from while it was going down."""
+    since = None
+    while not _stopping.is_set():
+        _set_state("running")
+        print("[*] Listening for container lifecycle events...")
+        since = since or f"{time.time():.9f}"
+        problem = "the event stream ended"
+        try:
+            since = _event_loop(client, since)
+        except Exception as e:
+            since = _last_event_since or since
+            problem = f"{type(e).__name__}: {str(e)[:200]}"
+        if _stopping.is_set():
+            return
+        print(f"[!] Lost the connection to Docker ({problem}) -- reconnecting. "
+              "Containers that die while it's down may be missed.")
+        _set_state("waiting_docker")
+        # Never relaunches Docker Desktop: it may have been quit on purpose.
+        if _stopping.wait(1):
+            return
+        client = _wait_for_docker(launch=False, wait=True)
+        if client is None:
+            return
 
 
 DOCKER_DESKTOP_PATHS = [
@@ -677,9 +839,16 @@ def start_docker_desktop():
     return False
 
 
-def _event_loop(client):
-    global _events_stream
-    _events_stream = client.events(decode=True)
+# Where the event stream had got to, for resuming it: the last event's time
+# and which events at that time are done (asking "since" includes them).
+_last_event_since = None
+_handled_events = collections.deque(maxlen=500)
+
+
+def _event_loop(client, since=None):
+    """Handles events until the stream ends. Returns where to resume."""
+    global _events_stream, _last_event_since
+    _events_stream = client.events(decode=True, since=since)
     for event in _events_stream:
         if _stopping.is_set():
             break
@@ -691,16 +860,28 @@ def _event_loop(client):
         container_id = actor.get("ID")
         if not container_id:
             continue
+        event_key = (event.get("timeNano"), container_id, action)
+        if event_key[0] and event_key in _handled_events:
+            continue  # sent again after a reconnect
+        _handled_events.append(event_key)
+        if event_key[0]:
+            _last_event_since = f"{event_key[0] // 10**9}.{event_key[0] % 10**9:09d}"
         attributes = actor.get("Attributes", {})
         container_name = attributes.get("name", container_id[:12])
         # Stamped by the daemon when the event was emitted, not when this
         # loop got round to reading it.
         event_time_ns = event.get("timeNano")
 
-        if action == "kill":
-            handle_kill(container_id, container_name, event_time_ns, attributes.get("signal"))
-        elif action == "die":
-            handle_die(container_id, container_name, event_time_ns, attributes.get("exitCode"))
+        # One container's failure must not end the capture of all the rest.
+        try:
+            if action == "kill":
+                handle_kill(container_id, container_name, event_time_ns, attributes.get("signal"))
+            elif action == "die":
+                handle_die(container_id, container_name, event_time_ns, attributes.get("exitCode"))
+        except Exception:
+            print(f"[!] Could not handle the {action} of {container_name}; carrying on:")
+            traceback.print_exc()
+    return _last_event_since or since
 
 
 if __name__ == "__main__":
@@ -712,6 +893,5 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         pass  # main() has already said "Stopped."
     except Exception:
-        import traceback
         traceback.print_exc()
         sys.exit(1)

@@ -83,7 +83,7 @@ def listen(port):
 
 
 class PortHistoryTests(unittest.TestCase):
-    CID = "p" * 64
+    CID = ("p" * 64, "2026-09-26T10:00:00Z")  # one run: container id + StartedAt
 
     def setUp(self):
         poller._port_history.pop(self.CID, None)

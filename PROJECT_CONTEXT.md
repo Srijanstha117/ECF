@@ -1,4 +1,4 @@
-# Forensic Evidence Capture for Ephemeral Containers — Full Project Context
+# DocIt — Full Project Context
 
 This document exists so a fresh Claude Code session (or any developer with no
 prior context) can pick this project up and continue or rebuild it correctly,
@@ -200,14 +200,15 @@ code/
 │   ├── test_auth.py           -- accounts, JWT sessions, revocation, lockout, setup, admin-only, search
 │   ├── test_status.py         -- listener heartbeat, single-instance guard, dashboard status
 │   ├── test_search.py         -- search suggestions: ranking, mix, groups, endpoint
+│   ├── test_robustness.py     -- runs kept apart, signals vs cause of death, connection errors, reconnecting
 │   └── test_background.py     -- windowless start, stop request, shut down, logs page, one dashboard
 ├── gui/                        -- evidence review dashboard (Phase 4)
 │   ├── app.py                  -- Flask app: pages, APIs, listener control, search, logs, shut down
 │   ├── auth.py                 -- accounts (scrypt), JWT sessions, lockout
 │   ├── runlog.py               -- identical copy of src/runlog.py (the exe can't import src/)
 │   ├── BUILD.md                -- PyInstaller packaging instructions
-│   ├── ContainerForensicsGUI.spec -- console=False (windowless)
-│   ├── ContainerForensicsGUI.exe -- packaged build (rebuild after any gui/ change: stop the running one first, it locks the file)
+│   ├── DocIt.spec              -- console=False (windowless)
+│   ├── DocIt.exe               -- packaged build (rebuild after any gui/ change: stop the running one first, it locks the file)
 │   ├── templates/
 │   │   ├── base.html           -- shell: nav, search + suggestions, listener status, user, Shut down
 │   │   ├── _macros.html        -- container table and tags
@@ -224,6 +225,38 @@ code/
 ```
 
 ## 5. Key bugs already found and fixed (do not reintroduce)
+
+- **Four capture bugs (found and fixed 2026-11-25, `tests/test_robustness.py`,
+  also checked live):**
+  - **Evidence carried over between runs of one container.** Poller data
+    was keyed by container id, which survives a stop/start. A poll in
+    flight during a death stored its results after that evidence was
+    written; a next run too short to be polled got them as its own. Now
+    everything in `poller.py` is keyed by run, `(id, StartedAt)`; late
+    results for a finished run are dropped, and a poll during which the
+    container restarted is discarded. No saved package showed the problem.
+  - **Any signal counted as the cause of death.** Docker's `kill` event
+    only means a signal was sent. A SIGHUP reload hours earlier gave "Sent
+    SIGHUP" and an hours-old process list, and later signals weren't
+    captured. A signal is now tied to a death only within 120 s (stop
+    signals: TERM, INT, QUIT, or the image's own STOPSIGNAL) or 3 s
+    (others); all signals are listed in `signals_received`. These two
+    windows are judgement calls: a graceful `docker stop -t` longer than
+    120 s reads as "Exited on its own", with the signal mentioned.
+  - **A connection error ended the listener.** Captures caught only
+    Docker's `APIError`. They now catch everything and record it, and
+    `_event_loop` survives a failing handler.
+  - **No reconnect after Docker restarted.** `_listen` reconnects and asks
+    for events since the last one handled, skipping repeats. It never
+    relaunches Docker Desktop (it may have been quit on purpose). After a
+    full daemon restart, deaths during the shutdown can still be missed.
+  - Found alongside: with a restart policy the container is running again
+    before its death is handled, so StartedAt/FinishedAt could be the next
+    run's (negative lifetime). `_run_times` detects this and uses the
+    poller's record. A container removed during listing no longer costs
+    the other containers that poll (`ignore_removed=True`).
+- **"Poll cycle took ..." warnings of minutes or hours** in `listener.log`
+  are the laptop in standby, not a bug. Turn sleep off for experiments.
 
 - **Docker event schema mismatch**: assumed `status`/`id` fields, real API
   sends `Action`/`Actor.ID`. Found via `tools/debug_events.py` (prints every
@@ -350,7 +383,7 @@ or the `docker` Python package at all, purely reads JSON off disk.
     deleted account ends open sessions at once.
   - Five wrong passwords lock that account for 60 s.
   - A POST carrying another site's Origin gets 403.
-  - Accounts live in `config/users.json` (git-ignored); `ECF_USERS_FILE`
+  - Accounts live in `config/users.json` (git-ignored); `DOCIT_USERS_FILE`
     overrides the path, which the tests use.
 - **Home page:**
   - six KPI tiles (listener, running now, packages, live evidence saved,
@@ -441,7 +474,7 @@ grey = lost; orange only marks the 0.5s poll interval.
 ## 7. Setup / run instructions
 
 **Everyday use (2026-09-27: no windows):** double-click `start.vbs`
-(Windows), `start.py` (any OS), or `gui/ContainerForensicsGUI.exe`.
+(Windows), `start.py` (any OS), or `gui/DocIt.exe`.
 Nothing but the browser appears (user request: no CMD windows).
 - `start.vbs` runs `venv\Scripts\pythonw.exe gui\app.py --open` hidden.
   The exe is built with `console=False`.
